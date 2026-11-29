@@ -30,88 +30,118 @@ def verify_api_key(x_api_key: Optional[str]):
     if x_api_key != API_SECRET_KEY:
         raise HTTPException(status_code=401, detail="Unauthorized: Invalid API Key")
 
-def extract_features(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.copy()
-    df['date'] = pd.to_datetime(df['date'])
-    df['day_of_week'] = df['date'].dt.dayofweek
-    df['lag_1'] = df['quantity'].shift(1)
-    df['lag_2'] = df['quantity'].shift(2)
-    df['lag_7'] = df['quantity'].shift(7)
-    df['rolling_mean_7'] = df['quantity'].shift(1).rolling(window=7, min_periods=1).mean()
-    return df
+def build_training_arrays(sales_history: List[DailySale]):
+    """Trả về (dates_parsed, quantities_array, X_train, y_train) tối ưu tốc độ."""
+    records = sorted(
+        ((pd.Timestamp(x.date), float(x.quantity)) for x in sales_history),
+        key=lambda r: r[0],
+    )
+    dates = [r[0] for r in records]
+    qty_arr = np.array([r[1] for r in records], dtype=np.float64)
+
+    n = len(qty_arr)
+    # Cần ít nhất 8 điểm để có đủ lag_1, lag_2, lag_7 và tối thiểu vài mẫu huấn luyện
+    if n < 10:
+        return dates, qty_arr, None, None
+
+    dows = np.array([d.dayofweek for d in dates], dtype=np.float64)
+
+    # Tạo feature từ index t = 7..n-1 (tương ứng lag_7 hợp lệ)
+    start_idx = 7
+    idx = np.arange(start_idx, n)
+
+    lag_1 = qty_arr[idx - 1]
+    lag_2 = qty_arr[idx - 2]
+    lag_7 = qty_arr[idx - 7]
+
+    # Trung bình trượt 7 ngày trước thời điểm t: [t-7 .. t-1]
+    csum = np.concatenate(([0.0], np.cumsum(qty_arr)))
+    rolling_mean_7 = (csum[idx] - csum[idx - 7]) / 7.0
+
+    X_train = np.column_stack([dows[idx], lag_1, lag_2, lag_7, rolling_mean_7])
+    y_train = qty_arr[idx]
+    return dates, qty_arr, X_train, y_train
 
 def run_single_forecast(item: MedicineItemRequest, forecast_days: int):
-    quantities = [float(x.quantity) for x in item.sales_history]
-    
-    # Nếu 30 ngày qua không bán được sản phẩm nào -> Trả về 0 ngay lập tức, không cần train model
-    if sum(quantities) == 0:
+    if not item.sales_history:
+        return {
+            "medicine_id": item.medicine_id,
+            "model_name": "Zero-History Fast Path",
+            "total_forecast": 0,
+            "recommended_daily_demand": 0.0,
+            "trend": "ỔN ĐỊNH",
+            "mae": 0.0,
+        }
+
+    dates, qty_arr, X_train, y_train = build_training_arrays(item.sales_history)
+    total_qty = float(np.sum(qty_arr))
+
+    # Fast Path 1: Không có doanh số trong toàn bộ chuỗi
+    if total_qty <= 0.0:
         return {
             "medicine_id": item.medicine_id,
             "model_name": "Random Forest Regressor (Zero-Sales Fast Path)",
             "total_forecast": 0,
             "recommended_daily_demand": 0.0,
             "trend": "ỔN ĐỊNH",
-            "mae": 0.0
+            "mae": 0.0,
         }
 
-    df = pd.DataFrame([{"date": x.date, "quantity": float(x.quantity)} for x in item.sales_history])
-    df = df.sort_values("date").reset_index(drop=True)
-    
-    df_features = extract_features(df)
-    train_df = df_features.dropna().reset_index(drop=True)
-
-    # Thuốc mới nhập, lịch sử quá ít (< 3 dòng sau khi tạo lag) -> Fallback trung bình
-    if len(train_df) < 3:
-        avg_daily = float(np.mean(quantities))
-        total_forecast = round(avg_daily * forecast_days)
+    # Fast Path 2: Dữ liệu quá ngắn để huấn luyện lag chuỗi thời gian
+    if X_train is None or len(y_train) < 3:
+        avg_daily = float(np.mean(qty_arr))
+        total_forecast = int(round(avg_daily * forecast_days))
         return {
             "medicine_id": item.medicine_id,
             "model_name": "Moving Average Fallback (Insufficient History)",
             "total_forecast": total_forecast,
             "recommended_daily_demand": round(avg_daily, 2),
             "trend": "ỔN ĐỊNH",
-            "mae": 0.0
+            "mae": 0.0,
         }
 
-    feature_cols = ['day_of_week', 'lag_1', 'lag_2', 'lag_7', 'rolling_mean_7']
-    X_train = train_df[feature_cols].values
-    y_train = train_df['quantity'].values
-
-    # Giảm n_estimators xuống 30 (với tập dữ liệu nhỏ 23 dòng, 30 cây cho độ chính xác tương đương 100 cây nhưng nhanh gấp 3.5 lần)
-    model = RandomForestRegressor(n_estimators=30, max_depth=5, random_state=42)
+    model = RandomForestRegressor(
+        n_estimators=25,
+        max_depth=5,
+        random_state=42,
+        n_jobs=1,
+    )
     model.fit(X_train, y_train)
+    train_preds = model.predict(X_train)
+    mae = float(mean_absolute_error(y_train, train_preds))
 
-    mae = mean_absolute_error(y_train, model.predict(X_train))
+    # Dự báo cuốn chiếu bằng list + numpy
+    history_list = qty_arr.tolist()
+    last_dow = int(dates[-1].dayofweek)
+    future_sum = 0.0
 
-    future_predictions = []
-    history_quantities = list(df['quantity'])
-    last_date = pd.to_datetime(df['date'].iloc[-1])
-
-    # Dùng mảng Numpy thuần trong vòng lặp để tối ưu tốc độ và RAM
     for step in range(1, forecast_days + 1):
-        target_date = last_date + pd.Timedelta(days=step)
-        day_of_week = target_date.day_of_week
+        dow = float((last_dow + step) % 7)
+        val_lag_1 = history_list[-1]
+        val_lag_2 = history_list[-2]
+        val_lag_7 = history_list[-7]
+        val_rolling_7 = sum(history_list[-7:]) / 7.0
 
-        val_lag_1 = history_quantities[-1]
-        val_lag_2 = history_quantities[-2] if len(history_quantities) >= 2 else val_lag_1
-        val_lag_7 = history_quantities[-7] if len(history_quantities) >= 7 else val_lag_1
-        val_rolling_7 = float(np.mean(history_quantities[-7:]))
+        x_future = np.array([[dow, val_lag_1, val_lag_2, val_lag_7, val_rolling_7]], dtype=np.float64)
+        pred_val = max(0.0, round(float(model.predict(x_future)[0]), 1))
 
-        X_future = np.array([[day_of_week, val_lag_1, val_lag_2, val_lag_7, val_rolling_7]])
-        pred_val = max(0.0, round(float(model.predict(X_future)[0]), 1))
+        future_sum += pred_val
+        history_list.append(pred_val)
 
-        future_predictions.append(pred_val)
-        history_quantities.append(pred_val)
+    total_forecast = int(round(future_sum))
+    daily_demand = round(total_forecast / forecast_days, 2) if forecast_days > 0 else 0.0
 
-    total_forecast = round(float(sum(future_predictions)))
-    daily_demand = round(total_forecast / forecast_days, 2)
-
-    recent_7_avg = float(np.mean(df['quantity'].tail(7)))
-    if recent_7_avg == 0:
+    recent_7_avg = float(np.mean(qty_arr[-7:])) if len(qty_arr) >= 7 else float(np.mean(qty_arr))
+    if recent_7_avg == 0.0:
         trend = "TĂNG MẠNH" if daily_demand > 0 else "ỔN ĐỊNH"
     else:
         growth_rate = (daily_demand - recent_7_avg) / recent_7_avg
-        trend = "TĂNG MẠNH" if growth_rate >= 0.15 else ("GIẢM DỐC" if growth_rate <= -0.15 else "ỔN ĐỊNH")
+        if growth_rate >= 0.15:
+            trend = "TĂNG MẠNH"
+        elif growth_rate <= -0.15:
+            trend = "GIẢM DỐC"
+        else:
+            trend = "ỔN ĐỊNH"
 
     return {
         "medicine_id": item.medicine_id,
@@ -119,7 +149,7 @@ def run_single_forecast(item: MedicineItemRequest, forecast_days: int):
         "total_forecast": total_forecast,
         "recommended_daily_demand": daily_demand,
         "trend": trend,
-        "mae": round(float(mae), 2)
+        "mae": round(mae, 2),
     }
 
 @app.get("/")
@@ -130,9 +160,10 @@ def health_check():
 @app.post("/api/predict-batch")
 def predict_batch(req: BatchForecastRequest, x_api_key: Optional[str] = Header(None)):
     verify_api_key(x_api_key)
-    results = {}
-    for item in req.items:
-        results[str(item.medicine_id)] = run_single_forecast(item, req.forecast_days)
+    results = {
+        str(item.medicine_id): run_single_forecast(item, req.forecast_days)
+        for item in req.items
+    }
     return {"success": True, "predictions": results}
 
 if __name__ == "__main__":
